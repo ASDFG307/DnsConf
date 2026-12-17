@@ -67,9 +67,17 @@ public class NextDnsTaskRunner extends DnsTaskRunner {
                 DonorDnsUtils.replaceIPs(overrides, dnsProfile);
             }
 
+            boolean compressionEnabled = COMPRESS;
+            if (overrides.size() > 500) {
+                Log.common("Redirect list exceeds NextDNS's 500 rewrite limit; compressing subdomains automatically.");
+                HostsCompressor.compress(overrides);
+                compressionEnabled = true;
+            }
+
             Log.step("Prepare rewrites");
             Map<String, CreateRewriteDto> requests = nextDnsRewriteService.buildNewRewrites(overrides);
-            List<CreateRewriteDto> createRewriteDtos = nextDnsRewriteService.cleanupOutdatedAndExcluded(requests);
+            List<CreateRewriteDto> createRewriteDtos =
+                    nextDnsRewriteService.cleanupOutdatedAndExcluded(requests, compressionEnabled);
 
             Log.step("Save rewrites");
             nextDnsRewriteService.saveRewrites(createRewriteDtos);

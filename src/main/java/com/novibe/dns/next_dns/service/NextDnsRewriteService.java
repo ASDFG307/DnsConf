@@ -5,6 +5,7 @@ import com.novibe.common.config.EnvironmentVariables;
 import com.novibe.common.service.ExcludeRedirectCheckService;
 import com.novibe.common.util.HostsCompressor;
 import com.novibe.common.util.Log;
+import com.novibe.common.exception.ProfileSetupException;
 import com.novibe.dns.next_dns.http.NextDnsRewriteClient;
 import com.novibe.dns.next_dns.http.dto.request.CreateRewriteDto;
 import com.novibe.dns.next_dns.http.dto.response.rewrite.RewriteDto;
@@ -12,7 +13,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -23,22 +24,31 @@ import static java.util.Objects.nonNull;
 @RequiredArgsConstructor
 public class NextDnsRewriteService {
 
+    private static final int NEXT_DNS_REWRITE_LIMIT = 500;
+
     private final NextDnsRewriteClient nextDnsRewriteClient;
     private final ExcludeRedirectCheckService excludeRedirectCheckService;
 
     public Map<String, CreateRewriteDto> buildNewRewrites(List<BypassRoute> overrides) {
-        Map<String, CreateRewriteDto> rewriteDtos = new HashMap<>();
+        Map<String, CreateRewriteDto> rewriteDtos = new LinkedHashMap<>();
         overrides.forEach(route -> rewriteDtos.putIfAbsent(route.website(), new CreateRewriteDto(route.website(), route.ip())));
         return rewriteDtos;
     }
 
     public List<CreateRewriteDto> cleanupOutdatedAndExcluded(Map<String, CreateRewriteDto> newRewriteRequests) {
-        List<RewriteDto> existingRewrites = getExistingRewrites();
+        return cleanupOutdatedAndExcluded(newRewriteRequests, EnvironmentVariables.COMPRESS);
+    }
 
-        if (isRequiresCompression(existingRewrites)) {
+    public List<CreateRewriteDto> cleanupOutdatedAndExcluded(
+            Map<String, CreateRewriteDto> newRewriteRequests,
+            boolean compressionEnabled) {
+        List<RewriteDto> existingRewrites = getExistingRewrites();
+        List<String> compressionIds = List.of();
+
+        if (isRequiresCompression(existingRewrites, compressionEnabled)) {
             Log.common("Compression enabled, but existing rewrites are not compressed yet.");
             Log.io("Removing %s existing rewrites to apply compression".formatted(existingRewrites.size()));
-            nextDnsRewriteClient.deleteRewritesByIds(existingRewrites.stream().map(RewriteDto::id).toList());
+            compressionIds = existingRewrites.stream().map(RewriteDto::id).toList();
             existingRewrites = List.of();
         }
 
@@ -57,11 +67,27 @@ public class NextDnsRewriteService {
             if (nonNull(request) && !request.content().equals(oldIp)) {
                 outdatedIds.add(existingRewrite.id());
             } else {
-                newRewriteRequests.remove(domain);
+                if (nonNull(request)) {
+                    newRewriteRequests.remove(domain);
+                } else {
+                    outdatedIds.add(existingRewrite.id());
+                }
             }
         }
         newRewriteRequests.keySet().removeIf(excludeRedirectCheckService::shouldExclude);
 
+        List<CreateRewriteDto> rewritesToCreate = List.copyOf(newRewriteRequests.values());
+        int rewritesAfterCleanup =
+                existingRewrites.size() - outdatedIds.size() - ignoredIds.size() + rewritesToCreate.size();
+        if (rewritesAfterCleanup > NEXT_DNS_REWRITE_LIMIT) {
+            throw ProfileSetupException.noStackTrace(
+                    "NextDNS rewrite limit exceeded: %s rewrites would remain, limit is %s. Enable COMPRESS or reduce REDIRECT."
+                            .formatted(rewritesAfterCleanup, NEXT_DNS_REWRITE_LIMIT));
+        }
+
+        if (!compressionIds.isEmpty()) {
+            nextDnsRewriteClient.deleteRewritesByIds(compressionIds);
+        }
         if (!outdatedIds.isEmpty()) {
             Log.io("Removing %s outdated rewrites from NextDNS".formatted(outdatedIds.size()));
             nextDnsRewriteClient.deleteRewritesByIds(outdatedIds);
@@ -70,7 +96,7 @@ public class NextDnsRewriteService {
             Log.io("Removing %s excluded rewrites from NextDNS".formatted(ignoredIds.size()));
             nextDnsRewriteClient.deleteRewritesByIds(ignoredIds);
         }
-        return List.copyOf(newRewriteRequests.values());
+        return rewritesToCreate;
     }
 
     public List<RewriteDto> getExistingRewrites() {
@@ -92,8 +118,11 @@ public class NextDnsRewriteService {
     }
 
     public boolean isRequiresCompression(List<RewriteDto> existingRewrites) {
-        if (EnvironmentVariables.COMPRESS) {
+        return isRequiresCompression(existingRewrites, EnvironmentVariables.COMPRESS);
+    }
 
+    public boolean isRequiresCompression(List<RewriteDto> existingRewrites, boolean compressionEnabled) {
+        if (compressionEnabled) {
             ArrayList<BypassRoute> routes = existingRewrites.stream()
                     .map(rewriteDto -> new BypassRoute(rewriteDto.content(), rewriteDto.name()))
                     .collect(Collectors.toCollection(ArrayList::new));
